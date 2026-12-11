@@ -3,8 +3,8 @@
 Publication is a consequence of a green build, not a separate manual act. Pushing a tag that
 matches `v*` runs [`.github/workflows/release.yml`](../.github/workflows/release.yml), which
 builds and tests the tagged commit, packages the self-contained win-x64 App + CLI, hashes the zip,
-extracts that zip into a fresh directory and smoke-tests the extracted CLI, and only then creates
-and publishes the GitHub release.
+extracts that zip into a fresh directory and smoke-tests the extracted CLI, then transfers the
+validated files to a minimal publication job that verifies and publishes the GitHub release.
 
 The workflow file is the source of truth for the steps. This page explains the contract and the
 operator path.
@@ -14,19 +14,20 @@ operator path.
 | # | Step | Gate |
 |---|---|---|
 | 1 | Check out the tag and resolve the version | Tag must match `v<major>.<minor>.<patch>[-suffix]` and equal `Version` in `Directory.Build.props`. A mismatch fails before anything is built. |
-| 2 | `dotnet restore`, `build`, `test OPIPP.slnx -c Release` | Any failing test stops the run. |
+| 2 | Require a .NET 10 SDK, then `dotnet restore`, `build`, `test OPIPP.slnx -c Release` | A missing SDK or any failing test stops the run. |
 | 3 | `dotnet publish` `Opipp.App` and `Opipp.Cli`, self-contained `win-x64`, into one folder | Both `Opipp.App.exe` and `Opipp.Cli.exe` must exist. |
 | 4 | Write `README-ALPHA.txt` | Carries the not-affiliated, AI-disclosure and GPLv3 wording from the previous builds. |
 | 5 | Zip the folder, compute SHA-256, write `release-notes.md` | The notes include `docs/release-notes/<version>.md` when present, then the checksum. |
 | 6 | Extract the zip into `$RUNNER_TEMP` and run the extracted `Opipp.Cli.exe -tif -q=10 -od=... capture.ser` on a generated 4-frame SER | Nonzero exit, a missing or non-TIFF output, or a frame-count mismatch fails the run. |
-| 7 | Upload the zip and notes as a workflow artifact | Kept 14 days, including on dry runs. |
-| 8 | Create a **draft** release with the zip attached | Tag name is the release title and tag; `-alpha` tags are marked prerelease. |
-| 9 | Read the draft back and check asset name, state `uploaded`, size, and prerelease flag | A bad upload leaves an unpublished draft. |
+| 7 | Upload the zip and notes as a workflow artifact through a commit-pinned action | Kept 14 days, including on dry runs. |
+| 8 | In the publication job, download the files through a commit-pinned action, verify the zip's size and SHA-256, then create a **draft** release | Tag name is the release title and tag; `-alpha` tags are marked prerelease. |
+| 9 | Read the draft metadata, download its asset, and verify its size and SHA-256 | A bad transfer or upload leaves an unpublished draft. |
 | 10 | `gh release edit --draft=false` and verify the release is no longer a draft | This is the only publication act. |
 
-Permissions are `contents: write` and nothing else. The token is passed to `gh` through `GH_TOKEN`
-and is never echoed. Concurrent runs are serialised by the `release-<ref>` concurrency group and are
-not cancelled mid-flight.
+The build job has only `contents: read`, does not persist checkout credentials, and uses immutable
+action commit SHAs. Only the publication job has `contents: write`; its token is passed to `gh`
+through `GH_TOKEN` and is never echoed. Concurrent runs are serialised by the `release-<ref>`
+concurrency group and are not cancelled mid-flight.
 
 Artifact name: `OPIPP-<version>-win-x64.zip`, for example `OPIPP-0.1.4-alpha-win-x64.zip`.
 `dist/` is scratch space in CI; it is git-ignored.
@@ -182,10 +183,10 @@ That makes the artifact's provenance a matter of trust, and it allowed the tag, 
 release notes to drift apart.
 
 The workflow removes the ordering choice. Building, testing, packaging and smoke-testing happen in
-the same job that creates the release, so a published release necessarily came from the tagged
-commit and passed the suite. It also removes the slow, flaky manual upload from the critical path:
-the asset is uploaded from the runner, and the release stays a draft until the uploaded asset's
-name, state and size have been read back.
+a read-only job, and only its hash-checked workflow artifact reaches the write-enabled publication
+job. A published release therefore came from the tagged commit and passed the suite. It also removes
+the slow, flaky manual upload from the critical path: the asset is uploaded from the runner, and the
+release stays a draft until the uploaded asset has been downloaded and its SHA-256 checked.
 
 ## What CI still does not verify
 
