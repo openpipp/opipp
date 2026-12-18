@@ -17,21 +17,30 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: build, test, package, smoke-test, publish
+  build:
+    name: build, test, package, smoke-test
     runs-on: windows-latest
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      zip_name: ${{ steps.meta.outputs.zip_name }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      hash: ${{ steps.package.outputs.hash }}
+      size: ${{ steps.package.outputs.size }}
 
     steps:
       - name: Check out the tagged commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Resolve and validate the version
         id: meta
@@ -89,10 +98,34 @@ jobs:
         shell: bash
         run: ./tools/check-docs.sh
 
-      - name: Set up .NET 10
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
+      - name: Require .NET 10
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdks = @(& dotnet --list-sdks)
+          if ($LASTEXITCODE -ne 0) {
+              throw "dotnet --list-sdks failed with exit code $LASTEXITCODE."
+          }
+          $sdkVersions = @($sdks | ForEach-Object {
+              if ($_ -match '^(10\.0\.\d+)\s') { $Matches[1] }
+          })
+          if ($sdkVersions.Count -eq 0) {
+              throw ".NET 10 SDK is not installed on the runner. Installed SDKs: $($sdks -join ', ')"
+          }
+          $selectedSdk = $sdkVersions | Sort-Object { [version]$_ } -Descending | Select-Object -First 1
+          @{
+              sdk = @{
+                  version = $selectedSdk
+                  rollForward = 'latestPatch'
+                  allowPrerelease = $false
+              }
+          } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath 'global.json' -Encoding utf8
+
+          $activeSdk = & dotnet --version
+          if ($LASTEXITCODE -ne 0 -or $activeSdk -ne $selectedSdk) {
+              throw "Failed to select .NET SDK $selectedSdk; dotnet selected '$activeSdk'."
+          }
+          Write-Host ".NET SDK $activeSdk is available and selected."
 
       - name: Restore
         run: dotnet restore OPIPP.slnx --nologo
@@ -341,7 +374,7 @@ jobs:
           Write-Host "Smoke test passed: $($tiffs.Count) TIFFs written under $outDir."
 
       - name: Upload packaged zip as a workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: OPIPP-${{ steps.meta.outputs.version }}-win-x64
           path: |
@@ -350,25 +383,61 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # Draft first, verify the uploaded asset, then publish. A failed upload or a size mismatch
-      # leaves an unpublished draft rather than a public release with a broken asset.
-      - name: Create draft release with the zip
-        if: github.event_name == 'push'
+  publish:
+    name: verify and publish
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download the validated release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: OPIPP-${{ needs.build.outputs.version }}-win-x64
+          path: release-transfer
+
+      # Hash the transferred zip immediately before gh uploads it. A transfer mismatch or a failed
+      # draft verification leaves no public release.
+      - name: Verify the zip and create a draft release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
-          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          TAG: ${{ needs.build.outputs.tag }}
+          ZIP_NAME: ${{ needs.build.outputs.zip_name }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          EXPECTED_HASH: ${{ needs.build.outputs.hash }}
+          EXPECTED_SIZE: ${{ needs.build.outputs.size }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $zipPath = Join-Path $env:GITHUB_WORKSPACE "dist\${env:ZIP_NAME}"
+          $transferRoot = Join-Path $env:GITHUB_WORKSPACE 'release-transfer'
+          $zipPath = Join-Path $transferRoot "dist\${env:ZIP_NAME}"
+          $notesPath = Join-Path $transferRoot 'release-notes.md'
+
+          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
+              throw "Transferred zip is missing at '$zipPath'."
+          }
+          if (-not (Test-Path -LiteralPath $notesPath -PathType Leaf)) {
+              throw "Transferred release notes are missing at '$notesPath'."
+          }
+
+          $actualSize = (Get-Item -LiteralPath $zipPath).Length
+          if ([long]$actualSize -ne [long]$env:EXPECTED_SIZE) {
+              throw "Transferred zip is $actualSize bytes, expected $env:EXPECTED_SIZE."
+          }
+          $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -cne $env:EXPECTED_HASH) {
+              throw "Transferred zip SHA-256 is '$actualHash', expected '$($env:EXPECTED_HASH)'."
+          }
+
           $ghArgs = @(
               'release', 'create', $env:TAG, $zipPath,
               '--repo', $env:GH_REPO,
               '--title', $env:TAG,
-              '--notes-file', (Join-Path $env:GITHUB_WORKSPACE 'release-notes.md'),
+              '--notes-file', $notesPath,
               '--verify-tag',
               '--draft'
           )
@@ -379,16 +448,16 @@ jobs:
               throw "gh release create failed with exit code $LASTEXITCODE. Any draft it created was left unpublished."
           }
 
-      - name: Verify the uploaded asset in the draft
-        if: github.event_name == 'push'
+      - name: Download and verify the draft asset
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
-          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
-          EXPECTED_SIZE: ${{ steps.package.outputs.size }}
+          TAG: ${{ needs.build.outputs.tag }}
+          ZIP_NAME: ${{ needs.build.outputs.zip_name }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          EXPECTED_HASH: ${{ needs.build.outputs.hash }}
+          EXPECTED_SIZE: ${{ needs.build.outputs.size }}
         run: |
           $ErrorActionPreference = 'Stop'
           $json = & gh release view $env:TAG --repo $env:GH_REPO --json tagName,isPrerelease,assets
@@ -412,15 +481,32 @@ jobs:
           if ([long]$asset[0].size -ne [long]$env:EXPECTED_SIZE) {
               throw "Asset size is $($asset[0].size) bytes, expected $env:EXPECTED_SIZE."
           }
-          Write-Host "Draft $env:TAG has $env:ZIP_NAME ($($asset[0].size) bytes, state $($asset[0].state))."
+
+          $downloadRoot = Join-Path $env:RUNNER_TEMP ("opipp-release-verify-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $downloadRoot | Out-Null
+          & gh release download $env:TAG --repo $env:GH_REPO --pattern $env:ZIP_NAME --dir $downloadRoot
+          if ($LASTEXITCODE -ne 0) { throw "gh release download failed with exit code $LASTEXITCODE." }
+
+          $downloadedZip = Join-Path $downloadRoot $env:ZIP_NAME
+          if (-not (Test-Path -LiteralPath $downloadedZip -PathType Leaf)) {
+              throw "Downloaded draft asset is missing at '$downloadedZip'."
+          }
+          $downloadedSize = (Get-Item -LiteralPath $downloadedZip).Length
+          if ([long]$downloadedSize -ne [long]$env:EXPECTED_SIZE) {
+              throw "Downloaded draft asset is $downloadedSize bytes, expected $env:EXPECTED_SIZE."
+          }
+          $downloadedHash = (Get-FileHash -LiteralPath $downloadedZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($downloadedHash -cne $env:EXPECTED_HASH) {
+              throw "Downloaded draft asset SHA-256 is '$downloadedHash', expected '$($env:EXPECTED_HASH)'."
+          }
+          Write-Host "Verified draft asset $env:ZIP_NAME ($downloadedSize bytes, SHA-256 $downloadedHash)."
 
       - name: Publish the release
-        if: github.event_name == 'push'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
           & gh release edit $env:TAG --repo $env:GH_REPO --draft=false

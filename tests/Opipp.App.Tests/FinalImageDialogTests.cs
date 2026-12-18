@@ -219,6 +219,13 @@ public sealed class FinalImageDialogTests
 
             Assert.Equal(45m, dialog.DerotateSearchNumericForTest.Value);
             Assert.Equal(45.0, dialog.Settings.DerotateSearchDegrees);
+
+            stored.DerotateSearchDegrees = 0.0;
+            using var belowMinimum = new FinalImageDialog(stored);
+            _ = belowMinimum.Handle;
+
+            Assert.Equal(0.1m, belowMinimum.DerotateSearchNumericForTest.Value);
+            Assert.Equal(0.1, belowMinimum.Settings.DerotateSearchDegrees);
         });
     }
 }

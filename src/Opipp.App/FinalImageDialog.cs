@@ -104,7 +104,8 @@ public sealed class FinalImageDialog : Form
         _derotateSearch = new NumericUpDown
         {
             DecimalPlaces = 1,
-            Minimum = (decimal)FinalImageSettings.MinDerotateSearchDegrees,
+            // Match the runtime conversion of the clamped value. A constant cast can round above 0.1m.
+            Minimum = Convert.ToDecimal(FinalImageSettings.MinDerotateSearchDegrees),
             Maximum = (decimal)FinalImageSettings.MaxDerotateSearchDegrees,
             Increment = 0.5m,
             Location = new Point(352, 132),
